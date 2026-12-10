@@ -1,4 +1,4 @@
-from versions import RELEASE_VERSION
+from Configuration.versions import RELEASE_VERSION
 
 TOKEN_API_URL = "https://sagar-jwt-api.vercel.app/api/public/token"
 TOKEN_API_TIMEOUT = 15
