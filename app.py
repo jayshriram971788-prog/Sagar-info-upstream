@@ -247,20 +247,12 @@ def _pick_account(server, exclude_uids=None):
                    key=lambda a: _cooldown.get((server, a["uid"]), 0))
 
 
-def _auth(server, exclude_uids=None):
-    """Returns (auth_dict, uid)."""
-    if server not in accounts:
-        raise GarenaAPIError(
-            f"Server '{server}' not found. Available servers: {list(accounts.keys())}",
-            400, "INVALID_SERVER",
-        )
-
-    account = _pick_account(server, exclude_uids=exclude_uids)
+def _auth_for(server, account):
+    """Return auth dict for a specific guest account (cached when possible)."""
     uid = account["uid"]
-
     cached = _get_cached_auth(server, uid)
     if cached:
-        return cached, uid
+        return cached
 
     try:
         auth = get_authorization(account["uid"], account["password"], server)
@@ -275,33 +267,69 @@ def _auth(server, exclude_uids=None):
         )
 
     _store_auth(server, uid, auth)
-    return auth, uid
+    return auth
 
 
 def _call_with_rotation(server, fn, context=""):
     """
-    Run fn(auth) -> result, retrying on another guest in this region
-    when a 429 or 401 comes back. Returns (result, uid_used).
+    Run fn(auth) -> result, rotating to another guest in the same region
+    whenever:
+      - the guest's token cannot be generated (dead / invalid credentials), or
+      - the real Garena call returns 401 / 429.
+    Returns (result, uid_used).
     """
-    pool_size = len(accounts.get(server, []))
-    tried     = set()
-    last_exc  = None
+    pool = accounts.get(server, [])
+    if not pool:
+        raise GarenaAPIError(
+            f"No guest accounts configured for server '{server}'.",
+            500, "NO_ACCOUNTS",
+        )
 
-    for _ in range(max(1, pool_size)):
-        auth, uid = _auth(server, exclude_uids=tried)
+    tried = set()
+    last_exc = None
+    last_status, last_code, last_msg = 500, "INTERNAL_SERVER_ERROR", "Unknown error"
+
+    for _ in range(len(pool)):
+        account = _pick_account(server, exclude_uids=tried)
+        uid = account["uid"]
+        if uid in tried:
+            break              # all guests already attempted
         tried.add(uid)
+
+        # (1) Get a token for THIS specific guest. Dead guests get skipped here,
+        #     instead of aborting the entire request.
+        try:
+            auth = _auth_for(server, account)
+        except Exception as e:
+            last_exc = e
+            last_status, last_code, last_msg = _classify_exception(
+                e, context=f"auth(server={server})"
+            )
+            print(f"[rotation] auth failed for {server}/{uid} "
+                  f"({last_code}), trying next guest")
+            _mark_cooldown(server, uid)
+            _invalidate_authorization(server, uid)
+            continue
+
+        # (2) Real Garena call.
         try:
             return fn(auth), uid
         except Exception as e:
-            status, code, msg = _classify_exception(e, context=context)
             last_exc = e
-            if status in (429, 401):
+            last_status, last_code, last_msg = _classify_exception(e, context=context)
+            if last_status in (429, 401):
                 _mark_cooldown(server, uid)
                 _invalidate_authorization(server, uid)
-                print(f"[rotation] {server}/{uid} -> {code}, trying next guest")
+                print(f"[rotation] {server}/{uid} -> {last_code}, trying next guest")
                 continue
+            # Non-rotatable (404 player-not-found, validation, 5xx) → stop.
             raise
 
+    # Every guest in this region was attempted and failed.
+    if isinstance(last_exc, TokenGenerationException):
+        raise last_exc
+    if last_status == 429:
+        raise GarenaAPIError(last_msg, 429, "ALL_GUESTS_EXHAUSTED")
     raise last_exc or GarenaAPIError(
         "All guest accounts for this region are rate-limited or unavailable.",
         429, "ALL_GUESTS_EXHAUSTED",
