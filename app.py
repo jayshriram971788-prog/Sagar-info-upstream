@@ -170,12 +170,16 @@ CORS(app)
 
 
 # ----------------------------- Token cache + rotation -----------------------------
-TOKEN_CACHE_TTL   = 6 * 60 * 60      # 6 hours per (server, uid)
-COOLDOWN_SECONDS  = 90               # skip a 429/401'd guest for this long
+TOKEN_CACHE_TTL   = 6 * 60 * 60      # 6 hours per uid (shared across servers)
+COOLDOWN_SECONDS  = 90               # skip a 429/401'd guest on THIS server for this long
 
-_token_cache      = {}               # (server, uid) -> {"auth": dict, "expires_at": float}
+# Token cache is keyed by `uid` only — one credential, one fetch, reused
+# for every server that uses the same account.
+_token_cache      = {}               # uid -> {"auth": dict, "expires_at": float}
 _token_cache_lock = threading.RLock()
 
+# Cooldown stays per (server, uid) — a 401 on SG doesn't block the same
+# token from working on BD (region-locking is server-specific).
 _cooldown         = {}               # (server, uid) -> monotonic expiry
 _cooldown_lock    = threading.RLock()
 
@@ -201,30 +205,29 @@ def _mark_cooldown(server, uid, seconds=COOLDOWN_SECONDS):
     print(f"[rotation] cooling down {server}/{uid} for {seconds}s")
 
 
-def _get_cached_auth(server, uid):
+def _get_cached_auth(uid):
     now = time.monotonic()
     with _token_cache_lock:
-        cached = _token_cache.get((server, uid))
+        cached = _token_cache.get(uid)
         if cached and cached["expires_at"] > now:
             return dict(cached["auth"])
     return None
 
 
-def _store_auth(server, uid, auth):
+def _store_auth(uid, auth):
     with _token_cache_lock:
-        _token_cache[(server, uid)] = {
+        _token_cache[uid] = {
             "auth": dict(auth),
             "expires_at": time.monotonic() + TOKEN_CACHE_TTL,
         }
 
 
-def _invalidate_authorization(server, uid=None):
+def _invalidate_authorization(uid=None):
     with _token_cache_lock:
         if uid is None:
-            for k in [k for k in _token_cache if k[0] == server]:
-                _token_cache.pop(k, None)
+            _token_cache.clear()
         else:
-            _token_cache.pop((server, uid), None)
+            _token_cache.pop(uid, None)
 
 
 def _pick_account(server, exclude_uids=None):
@@ -248,9 +251,13 @@ def _pick_account(server, exclude_uids=None):
 
 
 def _auth_for(server, account):
-    """Return auth dict for a specific guest account (cached when possible)."""
+    """Return auth dict for a specific guest account.
+
+    Cache is keyed by `uid` (credential), so the same guest configured
+    under several servers (SG, BD, PK, ...) only fetches ONE token.
+    """
     uid = account["uid"]
-    cached = _get_cached_auth(server, uid)
+    cached = _get_cached_auth(uid)
     if cached:
         return cached
 
@@ -266,7 +273,7 @@ def _auth_for(server, account):
             f"Empty token returned for server '{server}' uid={uid}"
         )
 
-    _store_auth(server, uid, auth)
+    _store_auth(uid, auth)
     return auth
 
 
@@ -296,8 +303,7 @@ def _call_with_rotation(server, fn, context=""):
             break              # all guests already attempted
         tried.add(uid)
 
-        # (1) Get a token for THIS specific guest. Dead guests get skipped here,
-        #     instead of aborting the entire request.
+        # (1) Get a token for THIS specific guest.
         try:
             auth = _auth_for(server, account)
         except Exception as e:
@@ -308,7 +314,7 @@ def _call_with_rotation(server, fn, context=""):
             print(f"[rotation] auth failed for {server}/{uid} "
                   f"({last_code}), trying next guest")
             _mark_cooldown(server, uid)
-            _invalidate_authorization(server, uid)
+            _invalidate_authorization(uid)
             continue
 
         # (2) Real Garena call.
@@ -319,7 +325,7 @@ def _call_with_rotation(server, fn, context=""):
             last_status, last_code, last_msg = _classify_exception(e, context=context)
             if last_status in (429, 401):
                 _mark_cooldown(server, uid)
-                _invalidate_authorization(server, uid)
+                _invalidate_authorization(uid)
                 print(f"[rotation] {server}/{uid} -> {last_code}, trying next guest")
                 continue
             # Non-rotatable (404 player-not-found, validation, 5xx) → stop.
