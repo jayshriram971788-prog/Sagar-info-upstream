@@ -32,16 +32,17 @@ class TokenGenerationException(GarenaAPIError):
 
 
 # ----------------------------- Known Garena error mapping -----------------------------
+# FIX #1: values are (status, code, msg) — matches what _classify_exception returns.
 GARENA_FRIENDLY_MESSAGES = {
-    "BR_ACCOUNT_NOT_FOUND":   ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
-    "ACCOUNT_NOT_FOUND":      ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
-    "PLAYER_NOT_FOUND":       ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
-    "INVALID_TOKEN":          ("UNAUTHORIZED",       401, "Authorization token is invalid or expired."),
-    "TOKEN_INVALID":          ("UNAUTHORIZED",       401, "Authorization token is invalid."),
-    "TOKEN_EXPIRED":          ("UNAUTHORIZED",       401, "Authorization token has expired."),
-    "RATE_LIMIT_EXCEEDED":    ("RATE_LIMIT_EXCEEDED",429, "Too many requests. Please try again later."),
-    "TOO_MANY_REQUESTS":      ("RATE_LIMIT_EXCEEDED",429, "Too many requests. Please try again later."),
-    "SERVER_BUSY":            ("UPSTREAM_API_ERROR", 503, "Garena server is currently unavailable. Please try again later."),
+    "BR_ACCOUNT_NOT_FOUND": (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
+    "ACCOUNT_NOT_FOUND":    (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
+    "PLAYER_NOT_FOUND":     (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
+    "INVALID_TOKEN":        (401, "UNAUTHORIZED",        "Authorization token is invalid or expired."),
+    "TOKEN_INVALID":        (401, "UNAUTHORIZED",        "Authorization token is invalid."),
+    "TOKEN_EXPIRED":        (401, "UNAUTHORIZED",        "Authorization token has expired."),
+    "RATE_LIMIT_EXCEEDED":  (429, "RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."),
+    "TOO_MANY_REQUESTS":    (429, "RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."),
+    "SERVER_BUSY":          (503, "UPSTREAM_API_ERROR",  "Garena server is currently unavailable. Please try again later."),
 }
 
 
@@ -90,6 +91,10 @@ def _match_garena_error(text):
 
 
 def _classify_exception(e, context=""):
+    # FIX #2: honour GarenaAPIError status/code/message instead of guessing.
+    if isinstance(e, GarenaAPIError):
+        return (e.status_code, e.code, e.message)
+
     try:
         response = getattr(e, "response", None)
         if response is not None:
@@ -171,7 +176,8 @@ CORS(app)
 
 # ----------------------------- Token cache + rotation -----------------------------
 TOKEN_CACHE_TTL   = 6 * 60 * 60      # 6 hours per uid (shared across servers)
-COOLDOWN_SECONDS  = 90               # skip a 429/401'd guest on THIS server for this long
+COOLDOWN_SECONDS  = 300              # skip a 429/401'd guest on THIS server for this long
+                                     # (bumped from 90s — Garena rate limits last longer)
 
 # Token cache is keyed by `uid` only — one credential, one fetch, reused
 # for every server that uses the same account.
@@ -441,7 +447,14 @@ def get_account_info():
                 if s not in servers_to_try:
                     servers_to_try.append(s)
 
+        # FIX #3: track the real failure reason across servers instead of
+        # blindly falling through to a 404 PLAYER_NOT_FOUND.
         last_error = None
+        last_status = None
+        last_code = None
+        last_msg = None
+        saw_not_found = False
+        saw_upstream_error = False
 
         for server in servers_to_try:
             try:
@@ -459,24 +472,56 @@ def get_account_info():
                     return json.dumps(result, indent=2, ensure_ascii=False), 200, {
                         "Content-Type": "application/json; charset=utf-8",
                     }
+                # Empty result -> player genuinely not on this server
+                saw_not_found = True
                 print(f"[accinfo] player not found on server={server}")
+
             except Exception as e:
                 last_error = e
                 status, code, message = _classify_exception(
                     e, context=f"accinfo(server={server})"
                 )
-                # Region's guest pool is fully exhausted → fail fast with 429.
+                last_status, last_code, last_msg = status, code, message
+
+                # Region's guest pool is fully exhausted -> fail fast with 429.
                 if status == 429:
                     retry_after = getattr(
                         getattr(e, "response", None), "headers", {}
                     ).get("Retry-After")
-                    payload = {"status": "error", "error": "RATE_LIMIT_EXCEEDED",
-                               "code": "RATE_LIMIT_EXCEEDED", "message": message}
+                    payload = {
+                        "status": "error",
+                        "error": "RATE_LIMIT_EXCEEDED",
+                        "code": "RATE_LIMIT_EXCEEDED",
+                        "message": message,
+                        "server": server,
+                    }
                     if retry_after:
                         payload["retry_after"] = retry_after
-                    return jsonify(payload), 429
+                    return jsonify(payload), 429, (
+                        {"Retry-After": retry_after} if retry_after else {}
+                    )
+
+                if code == "PLAYER_NOT_FOUND":
+                    saw_not_found = True
+                else:
+                    # 502 / 503 / 504 / 500 / etc — a real upstream failure
+                    saw_upstream_error = True
+
                 print(f"[accinfo] server={server} failed ({type(e).__name__}): {code}")
                 continue
+
+        # --- Fallback logic ------------------------------------------------
+        # If any server couldn't be checked due to an upstream error, report
+        # that error instead of lying with a 404 PLAYER_NOT_FOUND.
+        if saw_upstream_error and last_status is not None:
+            print(f"[accinfo] uid={uid_int} upstream error: {last_code} ({last_status})")
+            return jsonify({
+                "status": "error",
+                "error": last_code,
+                "code": last_code,
+                "message": last_msg,
+                "servers_checked": servers_to_try,
+            }), last_status
 
         print(f"[accinfo] player uid={uid_int} not found in any server: {servers_to_try}")
         return jsonify({
