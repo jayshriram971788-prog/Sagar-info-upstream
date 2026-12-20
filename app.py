@@ -32,17 +32,16 @@ class TokenGenerationException(GarenaAPIError):
 
 
 # ----------------------------- Known Garena error mapping -----------------------------
-# FIX #1: values are (status, code, msg) — matches what _classify_exception returns.
 GARENA_FRIENDLY_MESSAGES = {
-    "BR_ACCOUNT_NOT_FOUND": (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
-    "ACCOUNT_NOT_FOUND":    (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
-    "PLAYER_NOT_FOUND":     (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
-    "INVALID_TOKEN":        (401, "UNAUTHORIZED",        "Authorization token is invalid or expired."),
-    "TOKEN_INVALID":        (401, "UNAUTHORIZED",        "Authorization token is invalid."),
-    "TOKEN_EXPIRED":        (401, "UNAUTHORIZED",        "Authorization token has expired."),
-    "RATE_LIMIT_EXCEEDED":  (429, "RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."),
-    "TOO_MANY_REQUESTS":    (429, "RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."),
-    "SERVER_BUSY":          (503, "UPSTREAM_API_ERROR",  "Garena server is currently unavailable. Please try again later."),
+    "BR_ACCOUNT_NOT_FOUND":   ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
+    "ACCOUNT_NOT_FOUND":      ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
+    "PLAYER_NOT_FOUND":       ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
+    "INVALID_TOKEN":          ("UNAUTHORIZED",       401, "Authorization token is invalid or expired."),
+    "TOKEN_INVALID":          ("UNAUTHORIZED",       401, "Authorization token is invalid."),
+    "TOKEN_EXPIRED":          ("UNAUTHORIZED",       401, "Authorization token has expired."),
+    "RATE_LIMIT_EXCEEDED":    ("RATE_LIMIT_EXCEEDED",429, "Too many requests. Please try again later."),
+    "TOO_MANY_REQUESTS":      ("RATE_LIMIT_EXCEEDED",429, "Too many requests. Please try again later."),
+    "SERVER_BUSY":            ("UPSTREAM_API_ERROR", 503, "Garena server is currently unavailable. Please try again later."),
 }
 
 
@@ -91,10 +90,6 @@ def _match_garena_error(text):
 
 
 def _classify_exception(e, context=""):
-    # FIX #2: honour GarenaAPIError status/code/message instead of guessing.
-    if isinstance(e, GarenaAPIError):
-        return (e.status_code, e.code, e.message)
-
     try:
         response = getattr(e, "response", None)
         if response is not None:
@@ -175,17 +170,12 @@ CORS(app)
 
 
 # ----------------------------- Token cache + rotation -----------------------------
-TOKEN_CACHE_TTL   = 6 * 60 * 60      # 6 hours per uid (shared across servers)
-COOLDOWN_SECONDS  = 300              # skip a 429/401'd guest on THIS server for this long
-                                     # (bumped from 90s — Garena rate limits last longer)
+TOKEN_CACHE_TTL   = 6 * 60 * 60      # 6 hours per (server, uid)
+COOLDOWN_SECONDS  = 90               # skip a 429/401'd guest for this long
 
-# Token cache is keyed by `uid` only — one credential, one fetch, reused
-# for every server that uses the same account.
-_token_cache      = {}               # uid -> {"auth": dict, "expires_at": float}
+_token_cache      = {}               # (server, uid) -> {"auth": dict, "expires_at": float}
 _token_cache_lock = threading.RLock()
 
-# Cooldown stays per (server, uid) — a 401 on SG doesn't block the same
-# token from working on BD (region-locking is server-specific).
 _cooldown         = {}               # (server, uid) -> monotonic expiry
 _cooldown_lock    = threading.RLock()
 
@@ -211,29 +201,30 @@ def _mark_cooldown(server, uid, seconds=COOLDOWN_SECONDS):
     print(f"[rotation] cooling down {server}/{uid} for {seconds}s")
 
 
-def _get_cached_auth(uid):
+def _get_cached_auth(server, uid):
     now = time.monotonic()
     with _token_cache_lock:
-        cached = _token_cache.get(uid)
+        cached = _token_cache.get((server, uid))
         if cached and cached["expires_at"] > now:
             return dict(cached["auth"])
     return None
 
 
-def _store_auth(uid, auth):
+def _store_auth(server, uid, auth):
     with _token_cache_lock:
-        _token_cache[uid] = {
+        _token_cache[(server, uid)] = {
             "auth": dict(auth),
             "expires_at": time.monotonic() + TOKEN_CACHE_TTL,
         }
 
 
-def _invalidate_authorization(uid=None):
+def _invalidate_authorization(server, uid=None):
     with _token_cache_lock:
         if uid is None:
-            _token_cache.clear()
+            for k in [k for k in _token_cache if k[0] == server]:
+                _token_cache.pop(k, None)
         else:
-            _token_cache.pop(uid, None)
+            _token_cache.pop((server, uid), None)
 
 
 def _pick_account(server, exclude_uids=None):
@@ -257,13 +248,9 @@ def _pick_account(server, exclude_uids=None):
 
 
 def _auth_for(server, account):
-    """Return auth dict for a specific guest account.
-
-    Cache is keyed by `uid` (credential), so the same guest configured
-    under several servers (SG, BD, PK, ...) only fetches ONE token.
-    """
+    """Return auth dict for a specific guest account (cached when possible)."""
     uid = account["uid"]
-    cached = _get_cached_auth(uid)
+    cached = _get_cached_auth(server, uid)
     if cached:
         return cached
 
@@ -279,7 +266,7 @@ def _auth_for(server, account):
             f"Empty token returned for server '{server}' uid={uid}"
         )
 
-    _store_auth(uid, auth)
+    _store_auth(server, uid, auth)
     return auth
 
 
@@ -309,7 +296,8 @@ def _call_with_rotation(server, fn, context=""):
             break              # all guests already attempted
         tried.add(uid)
 
-        # (1) Get a token for THIS specific guest.
+        # (1) Get a token for THIS specific guest. Dead guests get skipped here,
+        #     instead of aborting the entire request.
         try:
             auth = _auth_for(server, account)
         except Exception as e:
@@ -320,7 +308,7 @@ def _call_with_rotation(server, fn, context=""):
             print(f"[rotation] auth failed for {server}/{uid} "
                   f"({last_code}), trying next guest")
             _mark_cooldown(server, uid)
-            _invalidate_authorization(uid)
+            _invalidate_authorization(server, uid)
             continue
 
         # (2) Real Garena call.
@@ -331,7 +319,7 @@ def _call_with_rotation(server, fn, context=""):
             last_status, last_code, last_msg = _classify_exception(e, context=context)
             if last_status in (429, 401):
                 _mark_cooldown(server, uid)
-                _invalidate_authorization(uid)
+                _invalidate_authorization(server, uid)
                 print(f"[rotation] {server}/{uid} -> {last_code}, trying next guest")
                 continue
             # Non-rotatable (404 player-not-found, validation, 5xx) → stop.
@@ -447,14 +435,7 @@ def get_account_info():
                 if s not in servers_to_try:
                     servers_to_try.append(s)
 
-        # FIX #3: track the real failure reason across servers instead of
-        # blindly falling through to a 404 PLAYER_NOT_FOUND.
         last_error = None
-        last_status = None
-        last_code = None
-        last_msg = None
-        saw_not_found = False
-        saw_upstream_error = False
 
         for server in servers_to_try:
             try:
@@ -472,56 +453,24 @@ def get_account_info():
                     return json.dumps(result, indent=2, ensure_ascii=False), 200, {
                         "Content-Type": "application/json; charset=utf-8",
                     }
-                # Empty result -> player genuinely not on this server
-                saw_not_found = True
                 print(f"[accinfo] player not found on server={server}")
-
             except Exception as e:
                 last_error = e
                 status, code, message = _classify_exception(
                     e, context=f"accinfo(server={server})"
                 )
-                last_status, last_code, last_msg = status, code, message
-
-                # Region's guest pool is fully exhausted -> fail fast with 429.
+                # Region's guest pool is fully exhausted → fail fast with 429.
                 if status == 429:
                     retry_after = getattr(
                         getattr(e, "response", None), "headers", {}
                     ).get("Retry-After")
-                    payload = {
-                        "status": "error",
-                        "error": "RATE_LIMIT_EXCEEDED",
-                        "code": "RATE_LIMIT_EXCEEDED",
-                        "message": message,
-                        "server": server,
-                    }
+                    payload = {"status": "error", "error": "RATE_LIMIT_EXCEEDED",
+                               "code": "RATE_LIMIT_EXCEEDED", "message": message}
                     if retry_after:
                         payload["retry_after"] = retry_after
-                    return jsonify(payload), 429, (
-                        {"Retry-After": retry_after} if retry_after else {}
-                    )
-
-                if code == "PLAYER_NOT_FOUND":
-                    saw_not_found = True
-                else:
-                    # 502 / 503 / 504 / 500 / etc — a real upstream failure
-                    saw_upstream_error = True
-
+                    return jsonify(payload), 429
                 print(f"[accinfo] server={server} failed ({type(e).__name__}): {code}")
                 continue
-
-        # --- Fallback logic ------------------------------------------------
-        # If any server couldn't be checked due to an upstream error, report
-        # that error instead of lying with a 404 PLAYER_NOT_FOUND.
-        if saw_upstream_error and last_status is not None:
-            print(f"[accinfo] uid={uid_int} upstream error: {last_code} ({last_status})")
-            return jsonify({
-                "status": "error",
-                "error": last_code,
-                "code": last_code,
-                "message": last_msg,
-                "servers_checked": servers_to_try,
-            }), last_status
 
         print(f"[accinfo] player uid={uid_int} not found in any server: {servers_to_try}")
         return jsonify({
