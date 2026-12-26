@@ -1,2 +1,2 @@
-MAIN_KEY = b'Yg&tc%DEuh6%Zc^8'
-MAIN_IV = b'6oyZDr22E3ychjM%'
+MAIN_KEY = b'4>!?DMF*4U+:T$.4'
+MAIN_IV = b'tru1*eN!tIC.b}j~'
