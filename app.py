@@ -4,6 +4,8 @@ import json
 import traceback
 import threading
 import time
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 
 from Utilities.until import load_accounts
@@ -14,10 +16,6 @@ from Api.InGame import get_player_personal_show, get_player_stats, search_accoun
 PLAYER_NOT_FOUND_MSG = (
     "Player not found in any region or not registered in Free Fire database."
 )
-
-# Server search priority. Any configured server not listed here is appended
-# in config order after these.
-SERVER_PRIORITY = ["IND", "BD", "PK", "SG", "ID", "MY", "TH", "VN", "BR", "US", "RU", "SA"]
 
 
 # ----------------------------- Custom Exceptions -----------------------------
@@ -36,17 +34,16 @@ class TokenGenerationException(GarenaAPIError):
 
 
 # ----------------------------- Known Garena error mapping -----------------------------
-# Values are (status, code, message) — matches _classify_exception output.
 GARENA_FRIENDLY_MESSAGES = {
-    "BR_ACCOUNT_NOT_FOUND": (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
-    "ACCOUNT_NOT_FOUND":    (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
-    "PLAYER_NOT_FOUND":     (404, "PLAYER_NOT_FOUND",    PLAYER_NOT_FOUND_MSG),
-    "INVALID_TOKEN":        (401, "UNAUTHORIZED",        "Authorization token is invalid or expired."),
-    "TOKEN_INVALID":        (401, "UNAUTHORIZED",        "Authorization token is invalid."),
-    "TOKEN_EXPIRED":        (401, "UNAUTHORIZED",        "Authorization token has expired."),
-    "RATE_LIMIT_EXCEEDED":  (429, "RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."),
-    "TOO_MANY_REQUESTS":    (429, "RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."),
-    "SERVER_BUSY":          (503, "UPSTREAM_API_ERROR",  "Garena server is currently unavailable. Please try again later."),
+    "BR_ACCOUNT_NOT_FOUND":   ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
+    "ACCOUNT_NOT_FOUND":      ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
+    "PLAYER_NOT_FOUND":       ("PLAYER_NOT_FOUND",   404, PLAYER_NOT_FOUND_MSG),
+    "INVALID_TOKEN":          ("UNAUTHORIZED",       401, "Authorization token is invalid or expired."),
+    "TOKEN_INVALID":          ("UNAUTHORIZED",       401, "Authorization token is invalid."),
+    "TOKEN_EXPIRED":          ("UNAUTHORIZED",       401, "Authorization token has expired."),
+    "RATE_LIMIT_EXCEEDED":    ("RATE_LIMIT_EXCEEDED",429, "Too many requests. Please try again later."),
+    "TOO_MANY_REQUESTS":      ("RATE_LIMIT_EXCEEDED",429, "Too many requests. Please try again later."),
+    "SERVER_BUSY":            ("UPSTREAM_API_ERROR", 503, "Garena server is currently unavailable. Please try again later."),
 }
 
 
@@ -95,10 +92,6 @@ def _match_garena_error(text):
 
 
 def _classify_exception(e, context=""):
-    # GarenaAPIError carries its own truth.
-    if isinstance(e, GarenaAPIError):
-        return (e.status_code, e.code, e.message)
-
     try:
         response = getattr(e, "response", None)
         if response is not None:
@@ -150,148 +143,205 @@ def _classify_exception(e, context=""):
         return (500, "INTERNAL_SERVER_ERROR", "Unknown error")
 
 
-# ----------------------------- Account pool normalisation -----------------------------
+# ----------------------------- Grouped config normalisation -----------------------------
 def _normalize_accounts(raw):
     """
     Accept both:
-      {"IND": {"uid": ..., "password": ...}}            # legacy
-      {"IND": [{"uid": ..., "password": ...}, ...]}     # pool
-    Return: {"IND": [ {"uid", "password"}, ... ], ...}  # always lists, deduped by uid
+      {"IND": [{"uid":..., "password":...}]}                    # legacy
+      {"IND": {"servers": ["IND"], "accounts": [...]}}          # group
+
+    Return: {"GROUP": {"servers": [...], "accounts": [{uid, password}, ...]}}
     """
     out = {}
-    for server, value in (raw or {}).items():
-        if isinstance(value, list):
-            pool = [a for a in value
-                    if isinstance(a, dict) and a.get("uid") and a.get("password")]
-        elif isinstance(value, dict) and value.get("uid") and value.get("password"):
-            pool = [value]
-        else:
-            pool = []
-        # Dedupe by uid so rotation can't get stuck retrying the same guest.
-        seen = set()
-        unique_pool = []
-        for a in pool:
-            if a["uid"] not in seen:
-                unique_pool.append(a)
-                seen.add(a["uid"])
-        if unique_pool:
-            out[server.upper()] = unique_pool
+    for key, value in (raw or {}).items():
+        if isinstance(value, dict) and "servers" in value:
+            servers = value.get("servers", [])
+            accs = value.get("accounts", [])
+            if not isinstance(servers, list) or not isinstance(accs, list):
+                continue
+            norm_accs = [
+                {"uid": str(a["uid"]), "password": a["password"]}
+                for a in accs
+                if isinstance(a, dict) and a.get("uid") and a.get("password")
+            ]
+            norm_servers = [s.upper() for s in servers if isinstance(s, str)]
+            if norm_servers and norm_accs:
+                out[key.upper()] = {"servers": norm_servers, "accounts": norm_accs}
+        elif isinstance(value, list):
+            norm_accs = [
+                {"uid": str(a["uid"]), "password": a["password"]}
+                for a in value
+                if isinstance(a, dict) and a.get("uid") and a.get("password")
+            ]
+            if norm_accs:
+                out[key.upper()] = {"servers": [key.upper()], "accounts": norm_accs}
     return out
 
 
-accounts = _normalize_accounts(load_accounts())
+groups = _normalize_accounts(load_accounts())
+
+# server (e.g. "BR") -> group name (e.g. "AMERICAS")
+server_to_group = {}
+for group_name, group in groups.items():
+    for server in group["servers"]:
+        server_to_group[server] = group_name
+
+# Backwards-compatible view: accounts[server] -> that server's group pool
+accounts = {}
+for group_name, group in groups.items():
+    for server in group["servers"]:
+        accounts[server] = group["accounts"]
+
+
+def _primary_server_for(group_name):
+    """First server in a group's list. Used for MajorLogin auth. Tokens are
+    generated once per group and reused across every server in that group."""
+    group = groups.get(group_name)
+    if group and group["servers"]:
+        return group["servers"][0]
+    return group_name
+
 
 app = Flask(__name__)
 CORS(app)
 
 
-# ----------------------------- Token cache + rotation -----------------------------
-TOKEN_CACHE_TTL = 6 * 60 * 60     # 6 hours per uid (shared across servers)
-COOLDOWN_SECONDS = 300            # skip a 429/401'd guest on THIS server
-SHORT_COOLDOWN = 60               # skip a 5xx'd guest briefly (may be Garena-wide)
+# ----------------------------- Token cache + per-group/per-endpoint rate limiting -----------------------------
+TOKEN_CACHE_TTL = 6 * 60 * 60
+AUTH_FAILURE_COOLDOWN_SECONDS = 90
+RATE_LIMIT_COOLDOWN_SECONDS = 5 * 24 * 60 * 60   # 5 days
+COOLDOWN_FILE = os.path.join(os.path.dirname(__file__), "Configuration", "rate_limits.json")
 
-# 5xx also rotates — Garena frequently returns 500 for bad tokens or transient
-# issues, and the next guest in the pool often works.
-ROTATE_ON = (429, 401, 500, 502, 503, 504)
-
-# Time budgets (Vercel Pro is 60s — stay well under).
-GLOBAL_TIME_BUDGET = 30           # total seconds per /accinfo request
-PER_SERVER_TIME_BUDGET = 12       # seconds per region
-
-# Token cache keyed by uid (credential) — reused across every server.
-_token_cache = {}                 # uid -> {"auth": dict, "expires_at": float}
+_token_cache = {}
 _token_cache_lock = threading.RLock()
-
-# Cooldown keyed by (server, uid) — region-specific.
-_cooldown = {}                    # (server, uid) -> monotonic expiry
-_cooldown_lock = threading.RLock()
-
-_rr = defaultdict(int)            # server -> counter
+_rr = defaultdict(int)
 _rr_lock = threading.Lock()
-
-# Response cache for successful accinfo calls (cuts Garena load dramatically).
-_response_cache = {}
-_response_cache_lock = threading.RLock()
-RESPONSE_CACHE_TTL = 60
-NEGATIVE_CACHE_TTL = 30
-
-
-def _cache_get(key):
-    with _response_cache_lock:
-        entry = _response_cache.get(key)
-        if entry and entry["expires_at"] > time.monotonic():
-            return entry["value"]
-    return None
+_cooldown_lock = threading.RLock()
+# Rate limit key: (group, uid, endpoint)
+#   - Group-level: an account rate-limited on AMERICAS/accinfo is still usable
+#     on GLOBAL/accinfo and on AMERICAS/stats|search.
+_account_cooldowns = {}
 
 
-def _cache_set(key, value, ttl=RESPONSE_CACHE_TTL):
-    with _response_cache_lock:
-        _response_cache[key] = {"value": value, "expires_at": time.monotonic() + ttl}
-        if len(_response_cache) > 2000:
-            now = time.monotonic()
-            expired = [k for k, v in _response_cache.items() if v["expires_at"] <= now]
-            for k in expired[:500]:
-                _response_cache.pop(k, None)
+def _load_cooldowns():
+    try:
+        with open(COOLDOWN_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        now = time.time()
+        for key, expiry in data.get("account_cooldowns", {}).items():
+            parts = key.split("|", 2)
+            if len(parts) != 3:
+                continue
+            group, uid, endpoint = parts
+            if float(expiry) > now:
+                _account_cooldowns[(group, uid, endpoint)] = float(expiry)
+    except FileNotFoundError:
+        return
+    except Exception as exc:
+        print(f"[rotation] could not load cooldown state ({type(exc).__name__})")
 
 
-def _ordered_servers(requested=None):
-    """Return the ordered list of servers to try."""
-    if requested:
-        return [requested] if requested in accounts else []
-    ordered = []
-    for s in SERVER_PRIORITY:
-        if s in accounts and s not in ordered:
-            ordered.append(s)
-    for s in accounts.keys():
-        if s not in ordered:
-            ordered.append(s)
-    return ordered
+def _save_cooldowns_locked():
+    try:
+        os.makedirs(os.path.dirname(COOLDOWN_FILE), exist_ok=True)
+        data = {
+            "account_cooldowns": {
+                "|".join(k): v for k, v in _account_cooldowns.items()
+                if v > time.time()
+            },
+        }
+        tmp = COOLDOWN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, COOLDOWN_FILE)
+    except Exception as exc:
+        print(f"[rotation] could not persist cooldown state ({type(exc).__name__})")
 
 
-def _rr_pick(server, candidates):
-    with _rr_lock:
-        i = _rr[server] % len(candidates)
-        _rr[server] += 1
-        return candidates[i]
+_load_cooldowns()
 
 
-def _is_healthy(server, uid):
+def _endpoint_name(context):
+    value = str(context or "").lower()
+    if value.startswith("accinfo"):
+        return "accinfo"
+    if value.startswith("stats"):
+        return "stats"
+    if value.startswith("search"):
+        return "search"
+    return value.split("(", 1)[0] or "unknown"
+
+
+def _group_of(server):
+    return server_to_group.get(server.upper(), server.upper())
+
+
+def _is_healthy(server, uid, endpoint):
+    """Healthy iff that exact (group, uid, endpoint) key is not in cooldown.
+    Different endpoints are independent."""
+    group = _group_of(server)
+    now = time.time()
     with _cooldown_lock:
-        return _cooldown.get((server, uid), 0) <= time.monotonic()
+        return _account_cooldowns.get((group, str(uid), endpoint), 0) <= now
 
 
-def _mark_cooldown(server, uid, seconds=COOLDOWN_SECONDS):
+def _mark_rate_limited(server, uid, endpoint, seconds=RATE_LIMIT_COOLDOWN_SECONDS):
+    """Mark this account for this endpoint within its group."""
+    group = _group_of(server)
+    expiry = time.time() + seconds
     with _cooldown_lock:
-        _cooldown[(server, uid)] = time.monotonic() + seconds
-    print(f"[rotation] cooling down {server}/{uid} for {seconds}s")
+        _account_cooldowns[(group, str(uid), endpoint)] = expiry
+        _save_cooldowns_locked()
+    print(f"[rotation] rate limit {group}/{uid}/{endpoint} for {seconds // 3600}h")
 
 
-def _get_cached_auth(uid):
+def _mark_auth_cooldown(server, uid, seconds=AUTH_FAILURE_COOLDOWN_SECONDS):
+    group = _group_of(server)
+    expiry = time.time() + seconds
+    with _cooldown_lock:
+        _account_cooldowns[(group, str(uid), "auth")] = expiry
+        _save_cooldowns_locked()
+    print(f"[rotation] auth cooldown {group}/{uid} for {seconds}s")
+
+
+def _get_cached_auth(server, uid):
+    group = _group_of(server)
     now = time.monotonic()
     with _token_cache_lock:
-        cached = _token_cache.get(uid)
+        cached = _token_cache.get((group, str(uid)))
         if cached and cached["expires_at"] > now:
             return dict(cached["auth"])
     return None
 
 
-def _store_auth(uid, auth):
+def _store_auth(server, uid, auth):
+    group = _group_of(server)
     with _token_cache_lock:
-        _token_cache[uid] = {
+        _token_cache[(group, str(uid))] = {
             "auth": dict(auth),
             "expires_at": time.monotonic() + TOKEN_CACHE_TTL,
         }
 
 
-def _invalidate_authorization(uid=None):
+def _invalidate_authorization(server, uid=None):
+    group = _group_of(server)
     with _token_cache_lock:
         if uid is None:
-            _token_cache.clear()
+            for key in [k for k in _token_cache if k[0] == group]:
+                _token_cache.pop(key, None)
         else:
-            _token_cache.pop(uid, None)
+            _token_cache.pop((group, str(uid)), None)
 
 
-def _pick_account(server, exclude_uids=None):
+def _rr_pick(server, candidates):
+    group = _group_of(server)
+    with _rr_lock:
+        idx = _rr[group] % len(candidates)
+        _rr[group] += 1
+        return candidates[idx]
+
+
+def _pick_account(server, endpoint, exclude_uids=None):
     pool = accounts.get(server, [])
     if not pool:
         raise GarenaAPIError(
@@ -299,51 +349,86 @@ def _pick_account(server, exclude_uids=None):
             500, "NO_ACCOUNTS",
         )
     exclude_uids = exclude_uids or set()
-    candidates = [a for a in pool if a["uid"] not in exclude_uids] or pool
-
-    healthy = [a for a in candidates if _is_healthy(server, a["uid"])]
+    candidates = [a for a in pool if str(a["uid"]) not in exclude_uids]
+    if not candidates:
+        raise GarenaAPIError(
+            f"All configured accounts for {server} have been tried.",
+            429, "NO_HEALTHY_GUESTS",
+        )
+    healthy = [
+        a for a in candidates
+        if _is_healthy(server, a["uid"], endpoint)
+        and _is_healthy(server, a["uid"], "auth")
+    ]
     if healthy:
         return _rr_pick(server, healthy)
 
+    # No healthy account in remaining candidates — report clearest reason.
+    group = _group_of(server)
+    now = time.time()
     with _cooldown_lock:
-        return min(candidates,
-                   key=lambda a: _cooldown.get((server, a["uid"]), 0))
+        endpoint_expiries = [
+            _account_cooldowns.get((group, str(a["uid"]), endpoint), 0)
+            for a in candidates
+        ]
+        auth_expiries = [
+            _account_cooldowns.get((group, str(a["uid"]), "auth"), 0)
+            for a in candidates
+        ]
+
+    if auth_expiries and all(expiry > now for expiry in auth_expiries):
+        retry_seconds = max(1, int(min(auth_expiries) - now))
+        raise GarenaAPIError(
+            f"All configured guest accounts for {group} are temporarily failing authentication. "
+            f"Retry in approximately {retry_seconds} seconds.",
+            503, "TOKEN_PROVIDER_UNAVAILABLE",
+        )
+
+    if endpoint_expiries and all(expiry > now for expiry in endpoint_expiries):
+        retry_seconds = max(1, int(min(endpoint_expiries) - now))
+        raise GarenaAPIError(
+            f"All configured accounts for {group}/{endpoint} are rate limited. "
+            f"Retry in approximately {retry_seconds} seconds.",
+            429, "RATE_LIMIT_COOLDOWN",
+        )
+
+    raise GarenaAPIError(
+        f"No currently healthy guest account is available for {group}.",
+        503, "NO_HEALTHY_GUESTS",
+    )
 
 
 def _auth_for(server, account):
-    """Return auth dict for a specific guest account (uid-keyed cache)."""
-    uid = account["uid"]
-    cached = _get_cached_auth(uid)
+    """Get a group-level authorization. The MajorLogin is performed against
+    the group's primary server, and the resulting {token, serverUrl} is cached
+    under (group, uid) so subsequent servers in the same group reuse it."""
+    group = _group_of(server)
+    uid = str(account["uid"])
+    cached = _get_cached_auth(server, uid)
     if cached:
         return cached
 
+    primary = _primary_server_for(group)
     try:
-        auth = get_authorization(account["uid"], account["password"], server)
-    except Exception as e:
-        _, _, msg = _classify_exception(e, context=f"auth(server={server})")
-        print(f"[auth] token provider failed for {server}/{uid} ({type(e).__name__})")
+        auth = get_authorization(account["uid"], account["password"], primary)
+    except Exception as exc:
+        _, _, msg = _classify_exception(exc, context=f"auth(server={primary})")
+        print(f"[auth] token provider failed for {group}/{uid} via {primary} ({type(exc).__name__})")
         raise TokenGenerationException(msg)
-
     if not auth or not auth.get("token") or not auth.get("serverUrl"):
-        raise TokenGenerationException(
-            f"Empty token returned for server '{server}' uid={uid}"
-        )
-
-    _store_auth(uid, auth)
+        raise TokenGenerationException(f"Empty token returned for group '{group}'.")
+    _store_auth(server, uid, auth)
     return auth
 
 
-def _call_with_rotation(server, fn, context="", deadline=None):
+def _call_with_rotation(server, fn, context=""):
     """
-    Run fn(auth) -> result, rotating through the whole guest pool on
-    429 / 401 / 5xx. Stops rotating only on definite 404 (player not found)
-    or validation errors.
-
-    Returns (result, uid_used, attempts) where attempts is a list of
-    {uid, status, code, stage} dicts — useful for error reporting.
-
-    Raises GarenaAPIError with an accurate aggregate code if all guests fail.
+    Cycle through the server's group account pool.
+      - 429  -> mark THIS account for THIS endpoint (5d) in THIS group, next account.
+      - 401  -> invalidate token, mark auth cooldown, next account.
+      - other -> raise immediately.
     """
+    endpoint = _endpoint_name(context)
     pool = accounts.get(server, [])
     if not pool:
         raise GarenaAPIError(
@@ -352,106 +437,55 @@ def _call_with_rotation(server, fn, context="", deadline=None):
         )
 
     tried = set()
-    attempts = []
     last_exc = None
-    last_status, last_code, last_msg = 500, "INTERNAL_SERVER_ERROR", "Unknown error"
+    rate_limit_encountered = False
 
-    counts = {"rate_limit": 0, "auth": 0, "upstream": 0, "other": 0}
-    stopped_reason = None
-
-    for idx in range(len(pool)):
-        # Respect the time budget — don't burn the whole request on one region.
-        if deadline is not None and time.monotonic() >= deadline:
-            stopped_reason = "deadline"
-            print(f"[rotation] {server}: per-server deadline hit after {idx} attempts")
+    for _ in range(len(pool)):
+        try:
+            account = _pick_account(server, endpoint, exclude_uids=tried)
+        except GarenaAPIError:
+            if not tried:
+                raise
             break
 
-        account = _pick_account(server, exclude_uids=tried)
-        uid = account["uid"]
-        if uid in tried:
-            break  # shouldn't happen after dedupe, but be defensive
+        uid = str(account["uid"])
         tried.add(uid)
 
-        # (1) Auth
         try:
             auth = _auth_for(server, account)
-        except Exception as e:
-            last_exc = e
-            last_status, last_code, last_msg = _classify_exception(
-                e, context=f"auth(server={server})"
-            )
-            counts["auth"] += 1
-            attempts.append({"uid": uid, "stage": "auth",
-                             "status": last_status, "code": last_code})
-            print(f"[rotation] {server}/{uid} auth failed -> {last_code} "
-                  f"({idx+1}/{len(pool)})")
-            _mark_cooldown(server, uid, COOLDOWN_SECONDS)
-            _invalidate_authorization(uid)
+        except Exception as exc:
+            last_exc = exc
+            print(f"[rotation] auth failed for {server}/{uid}; trying another configured guest")
+            _mark_auth_cooldown(server, uid)
+            _invalidate_authorization(server, uid)
             continue
 
-        # (2) Real Garena call
         try:
-            result = fn(auth)
-            attempts.append({"uid": uid, "stage": "call", "status": 200, "code": "OK"})
-            return result, uid, attempts
-        except Exception as e:
-            last_exc = e
-            last_status, last_code, last_msg = _classify_exception(e, context=context)
-            attempts.append({"uid": uid, "stage": "call",
-                             "status": last_status, "code": last_code})
-
-            if last_status == 429:
-                counts["rate_limit"] += 1
-                print(f"[rotation] {server}/{uid} -> 429 ({idx+1}/{len(pool)}), "
-                      f"cooling down and rotating")
-                _mark_cooldown(server, uid, COOLDOWN_SECONDS)
-                _invalidate_authorization(uid)
+            return fn(auth), uid
+        except Exception as exc:
+            last_exc = exc
+            status, code, message = _classify_exception(exc, context=context)
+            if status == 429:
+                _mark_rate_limited(server, uid, endpoint)
+                rate_limit_encountered = True
+                print(f"[rotation] rate limit for {server}/{uid}/{endpoint}; trying next account")
                 continue
-            if last_status == 401:
-                counts["auth"] += 1
-                print(f"[rotation] {server}/{uid} -> 401 ({idx+1}/{len(pool)}), "
-                      f"cooling down and rotating")
-                _mark_cooldown(server, uid, COOLDOWN_SECONDS)
-                _invalidate_authorization(uid)
+            if status == 401:
+                _invalidate_authorization(server, uid)
+                _mark_auth_cooldown(server, uid)
+                print(f"[rotation] invalid token for {server}/{uid}; trying another guest")
                 continue
-            if last_status in (500, 502, 503, 504):
-                counts["upstream"] += 1
-                print(f"[rotation] {server}/{uid} -> {last_status} "
-                      f"({idx+1}/{len(pool)}), rotating (upstream 5xx)")
-                _mark_cooldown(server, uid, SHORT_COOLDOWN)
-                continue
-
-            # 404 or validation error — don't rotate, propagate immediately.
             raise
 
-    # --- All guests exhausted (or deadline hit) -----------------------------
-    total = counts["rate_limit"] + counts["auth"] + counts["upstream"] + counts["other"]
-
-    # Pick the most accurate aggregate code.
-    if counts["rate_limit"] > 0 and counts["upstream"] == 0 and counts["auth"] == 0:
+    if rate_limit_encountered:
         raise GarenaAPIError(
-            f"All {total} guests for region '{server}' are rate-limited.",
-            429, "RATE_LIMIT_EXCEEDED",
+            f"Rate limit exceeded for {server}/{endpoint}. All configured accounts are rate limited.",
+            429, "RATE_LIMIT_COOLDOWN",
         )
-    if counts["upstream"] > 0 and counts["rate_limit"] == 0 and counts["auth"] == 0:
-        raise GarenaAPIError(
-            f"All {total} guests for region '{server}' hit upstream 5xx errors.",
-            502, "UPSTREAM_API_ERROR",
-        )
-    if counts["rate_limit"] > 0:
-        # Mixed failures — rate limiting is the most actionable cause.
-        raise GarenaAPIError(
-            f"All {total} guests for region '{server}' failed "
-            f"(rate_limit={counts['rate_limit']}, upstream={counts['upstream']}, "
-            f"auth={counts['auth']}).",
-            429, "ALL_GUESTS_EXHAUSTED",
-        )
-    if counts["auth"] > 0:
-        raise TokenGenerationException(last_msg)
-    raise last_exc or GarenaAPIError(
-        f"All {total} guests for region '{server}' failed.",
-        500, "ALL_GUESTS_EXHAUSTED",
-    )
+    if last_exc:
+        status, code, message = _classify_exception(last_exc, context=context)
+        raise GarenaAPIError(message, status, code)
+    raise GarenaAPIError("No usable guest account is available.", 429, "NO_HEALTHY_GUESTS")
 
 
 # ----------------------------- Error handlers -----------------------------
@@ -491,7 +525,13 @@ def health():
         "status": "ok",
         "message": "INFO API is running",
         "endpoints": ["/accinfo", "/stats", "/search"],
-        "priority": SERVER_PRIORITY,
+        "groups": {
+            name: {
+                "servers": g["servers"],
+                "accounts": len(g["accounts"]),
+            }
+            for name, g in groups.items()
+        },
         "regions": {k: len(v) for k, v in accounts.items()},
     }), 200
 
@@ -499,16 +539,17 @@ def health():
 @app.route("/accinfo", methods=["GET"])
 def get_account_info():
     try:
-        requested_server = request.args.get("server")
+        requested_server = request.args.get("server") or request.args.get("region")
         uid = request.args.get("uid")
         need_gallery_info = request.args.get("need_gallery_info", "false")
+        need_spark_info = request.args.get("need_spark_info", "false")
+        need_blacklist = request.args.get("need_blacklist", "true")
         call_sign_src = request.args.get("call_sign_src", "7")
 
         if not uid:
             return jsonify({"status": "error", "error": "MISSING_UID",
                             "code": "MISSING_UID",
                             "message": "Empty 'uid' parameter."}), 400
-
         try:
             uid_int = int(uid)
             if uid_int <= 0:
@@ -518,25 +559,26 @@ def get_account_info():
                             "code": "INVALID_UID",
                             "message": "UID must be a positive integer."}), 400
 
-        if isinstance(need_gallery_info, str):
-            v = need_gallery_info.lower()
-            if v in ("true", "1", "yes"):
-                need_gallery_info = True
-            elif v in ("false", "0", "no"):
-                need_gallery_info = False
-            else:
-                return jsonify({"status": "error", "error": "INVALID_GALLERY_PARAM",
-                                "code": "INVALID_GALLERY_PARAM",
-                                "message": "need_gallery_info must be true/false, 1/0."}), 400
+        def parse_bool(name, value):
+            if isinstance(value, bool):
+                return value
+            value = str(value).strip().lower()
+            if value in ("true", "1", "yes", "on"):
+                return True
+            if value in ("false", "0", "no", "off"):
+                return False
+            raise ValueError(f"{name} must be true/false, 1/0, yes/no.")
 
         try:
+            need_gallery_info = parse_bool("need_gallery_info", need_gallery_info)
+            need_spark_info = parse_bool("need_spark_info", need_spark_info)
+            need_blacklist = parse_bool("need_blacklist", need_blacklist)
             call_sign_src_int = int(call_sign_src)
             if call_sign_src_int < 0:
-                raise ValueError
-        except (ValueError, TypeError):
-            return jsonify({"status": "error", "error": "INVALID_CALL_SIGN_SRC",
-                            "code": "INVALID_CALL_SIGN_SRC",
-                            "message": "call_sign_src must be a non-negative integer."}), 400
+                raise ValueError("call_sign_src must be a non-negative integer.")
+        except ValueError as exc:
+            return jsonify({"status": "error", "error": "INVALID_PARAMETER",
+                            "code": "INVALID_PARAMETER", "message": str(exc)}), 400
 
         if requested_server:
             server = requested_server.upper()
@@ -547,195 +589,121 @@ def get_account_info():
                                 "available_servers": list(accounts.keys())}), 400
             servers_to_try = [server]
         else:
-            servers_to_try = _ordered_servers()
+            # IND first (own group), then everything else. Remaining scanned 2-2.
+            servers_to_try = (["IND"] if "IND" in accounts else [])
+            servers_to_try += [s for s in accounts if s != "IND"]
 
-        # --- Response cache -----------------------------------------------
-        cache_key = f"accinfo:{uid_int}:{int(bool(need_gallery_info))}:{call_sign_src_int}"
-        cached = _cache_get(cache_key)
-        if cached is not None:
-            print(f"[accinfo] cache HIT uid={uid_int}")
-            return json.dumps(cached, indent=2, ensure_ascii=False), 200, {
-                "Content-Type": "application/json; charset=utf-8",
-                "X-Cache": "HIT",
-            }
-
-        # --- Per-server outcomes for accurate reporting -------------------
-        # server -> {"attempts": [...], "rate_limit": n, "upstream": n, ...}
-        outcomes = {}
-        global_deadline = time.monotonic() + GLOBAL_TIME_BUDGET
-
-        for server in servers_to_try:
-            if time.monotonic() >= global_deadline:
-                print(f"[accinfo] global deadline hit, skipping {server}")
-                break
-
-            per_server_deadline = min(
-                time.monotonic() + PER_SERVER_TIME_BUDGET,
-                global_deadline,
+        def fetch_region(server):
+            print(f"[accinfo] trying server={server} uid={uid_int}")
+            result, guest_uid = _call_with_rotation(
+                server,
+                lambda auth: get_player_personal_show(
+                    auth["serverUrl"], auth["token"], uid_int,
+                    need_gallery_info=need_gallery_info,
+                    call_sign_src=call_sign_src_int,
+                    need_blacklist=need_blacklist,
+                    need_spark_info=need_spark_info,
+                ),
+                context="accinfo",
             )
+            return server, guest_uid, result
 
+        if requested_server:
             try:
-                print(f"[accinfo] trying server={server} uid={uid_int} "
-                      f"pool_size={len(accounts.get(server, []))}")
-                result, uid_used, attempts = _call_with_rotation(
-                    server,
-                    lambda auth: get_player_personal_show(
-                        auth["serverUrl"], auth["token"],
-                        uid_int, bool(need_gallery_info), call_sign_src_int,
-                    ),
-                    context=f"accinfo(server={server})",
-                    deadline=per_server_deadline,
-                )
-
-                # Record this server's attempts for later reporting.
-                outcomes[server] = {
-                    "attempts": attempts,
-                    "success": True,
-                }
-
+                server, guest_uid, result = fetch_region(servers_to_try[0])
                 if result:
-                    print(f"[accinfo] player found uid={uid_int} server={server} "
-                          f"guest={uid_used}")
-                    _cache_set(cache_key, result, RESPONSE_CACHE_TTL)
-                    return json.dumps(result, indent=2, ensure_ascii=False), 200, {
-                        "Content-Type": "application/json; charset=utf-8",
-                        "X-Guest": str(uid_used),
-                        "X-Server": server,
-                    }
-                # Empty result → player genuinely not on this server.
-                outcomes[server]["success"] = False
-                outcomes[server]["reason"] = "empty_result"
-                print(f"[accinfo] player not found on server={server}")
+                    return jsonify(result), 200
+                return jsonify({"status": "error", "error": "PLAYER_NOT_FOUND",
+                                "code": "PLAYER_NOT_FOUND",
+                                "message": PLAYER_NOT_FOUND_MSG,
+                                "servers_checked": [server]}), 404
+            except GarenaAPIError as exc:
+                return jsonify({"status": "error", "error": exc.code,
+                                "code": exc.code, "message": exc.message}), exc.status_code
 
-            except GarenaAPIError as e:
-                status, code, message = _classify_exception(
-                    e, context=f"accinfo(server={server})"
-                )
-                outcomes[server] = {
-                    "status": status, "code": code, "message": message,
-                    "success": False,
-                }
-                print(f"[accinfo] server={server} failed: {code} ({status})")
+        checked = []
+        errors = []
+        remaining = list(servers_to_try)
 
-                # Region fully exhausted → continue to next server (don't
-                # 429 immediately if other regions might still work).
-                if status == 429:
-                    continue
+        # IND first, alone.
+        if remaining and remaining[0] == "IND":
+            try:
+                server, guest_uid, result = fetch_region("IND")
+                checked.append("IND")
+                if result:
+                    print(f"[accinfo] player found uid={uid_int} server=IND")
+                    return jsonify(result), 200
+            except Exception as exc:
+                checked.append("IND")
+                if isinstance(exc, GarenaAPIError):
+                    status, code, message = exc.status_code, exc.code, exc.message
+                else:
+                    status, code, message = _classify_exception(exc, "accinfo")
+                errors.append((status, code, message))
+                print(f"[accinfo] IND failed: {code}")
+            remaining = remaining[1:]
 
-            except Exception as e:
-                status, code, message = _classify_exception(
-                    e, context=f"accinfo(server={server})"
-                )
-                outcomes[server] = {
-                    "status": status, "code": code, "message": message,
-                    "success": False,
-                }
-                print(f"[accinfo] server={server} failed: {code} ({status})")
-                continue
+        # Remaining servers, 2-2 in parallel.
+        # Grouped accounts share tokens: e.g. NA, BR, SAC, LATAM all reuse the
+        # AMERICAS token cached under (AMERICAS, uid). 2 IDs active at once.
+        for offset in range(0, len(remaining), 2):
+            batch = remaining[offset:offset + 2]
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                future_map = {executor.submit(fetch_region, server): server for server in batch}
+                for future in as_completed(future_map):
+                    server = future_map[future]
+                    try:
+                        found_server, guest_uid, result = future.result()
+                        checked.append(found_server)
+                        if result:
+                            print(f"[accinfo] player found uid={uid_int} server={found_server}")
+                            for pending in future_map:
+                                if pending is not future:
+                                    pending.cancel()
+                            return jsonify(result), 200
+                    except GarenaAPIError as exc:
+                        checked.append(server)
+                        errors.append((exc.status_code, exc.code, exc.message))
+                        print(f"[accinfo] server={server} failed: {exc.code}")
+                    except Exception as exc:
+                        checked.append(server)
+                        status, code, message = _classify_exception(exc, "accinfo")
+                        errors.append((status, code, message))
+                        print(f"[accinfo] server={server} failed: {code}")
 
-        # --- Aggregate final answer ---------------------------------------
-        # Look at every server we tried and return the most accurate error.
-        def _out_status(o):
-            return o.get("status") or 404
+        if errors and all(item[0] == 429 for item in errors) and len(checked) == len(servers_to_try):
+            return jsonify({"status": "error", "error": "RATE_LIMIT_COOLDOWN",
+                            "code": "RATE_LIMIT_COOLDOWN",
+                            "message": "All checked regions are cooling down for this endpoint.",
+                            "servers_checked": checked}), 429
 
-        def _out_code(o):
-            return o.get("code") or (
-                "PLAYER_NOT_FOUND" if o.get("success") is False else "UNKNOWN"
-            )
+        upstream_errors = [item for item in errors if item[0] >= 500]
+        if upstream_errors:
+            return jsonify({"status": "error", "error": "UPSTREAM_API_ERROR",
+                            "code": "UPSTREAM_API_ERROR",
+                            "message": "One or more game regions returned an upstream error.",
+                            "servers_checked": checked}), 502
 
-        codes = [_out_code(o) for o in outcomes.values()]
-        statuses = [_out_status(o) for o in outcomes.values()]
+        auth_errors = [item for item in errors if item[0] == 401]
+        if auth_errors and not any(item[0] == 404 for item in errors):
+            return jsonify({"status": "error", "error": auth_errors[-1][1],
+                            "code": auth_errors[-1][1],
+                            "message": auth_errors[-1][2],
+                            "servers_checked": checked}), 401
 
-        any_rate_limit = any(
-            c in ("RATE_LIMIT_EXCEEDED", "ALL_GUESTS_EXHAUSTED") for c in codes
-        )
-        any_upstream = any(s >= 500 for s in statuses)
-        any_not_found = any(c == "PLAYER_NOT_FOUND" for c in codes)
-        any_success_404 = any(o.get("reason") == "empty_result"
-                              for o in outcomes.values())
+        return jsonify({"status": "error", "error": "PLAYER_NOT_FOUND",
+                        "code": "PLAYER_NOT_FOUND",
+                        "message": PLAYER_NOT_FOUND_MSG,
+                        "servers_checked": checked}), 404
 
-        # Build a compact per-server summary so the user can SEE rotation
-        # happened and WHY it failed.
-        per_server = {}
-        for srv, o in outcomes.items():
-            if "attempts" in o:
-                per_server[srv] = {
-                    "tried_guests": len(o["attempts"]),
-                    "guests": [
-                        {"uid": a["uid"], "status": a["status"], "code": a["code"]}
-                        for a in o["attempts"]
-                    ],
-                }
-            else:
-                per_server[srv] = {
-                    "status": o.get("status"),
-                    "code": o.get("code"),
-                    "message": o.get("message"),
-                    "reason": o.get("reason"),
-                }
-
-        # 1) Everything was a clean 404 → player genuinely doesn't exist.
-        if (any_not_found or any_success_404) and not any_rate_limit and not any_upstream:
-            _cache_set(cache_key, {"_not_found": True}, NEGATIVE_CACHE_TTL)
-            return jsonify({
-                "status": "error",
-                "error": "PLAYER_NOT_FOUND",
-                "code": "PLAYER_NOT_FOUND",
-                "message": PLAYER_NOT_FOUND_MSG,
-                "servers_checked": list(outcomes.keys()),
-                "per_server": per_server,
-            }), 404
-
-        # 2) Rate limiting played a role → 429 with full detail.
-        if any_rate_limit:
-            return jsonify({
-                "status": "error",
-                "error": "RATE_LIMIT_EXCEEDED",
-                "code": "RATE_LIMIT_EXCEEDED",
-                "message": (
-                    "All guest accounts across the tried regions are "
-                    "rate-limited or exhausted. Try again later, add more "
-                    "guest accounts, or increase COOLDOWN_SECONDS."
-                ),
-                "servers_checked": list(outcomes.keys()),
-                "per_server": per_server,
-            }), 429
-
-        # 3) Only upstream 5xx errors → 502.
-        if any_upstream:
-            return jsonify({
-                "status": "error",
-                "error": "UPSTREAM_API_ERROR",
-                "code": "UPSTREAM_API_ERROR",
-                "message": (
-                    "Garena returned 5xx errors for all tried guests. "
-                    "This is a Garena-side problem — try again shortly."
-                ),
-                "servers_checked": list(outcomes.keys()),
-                "per_server": per_server,
-            }), 502
-
-        # 4) Fallback.
-        return jsonify({
-            "status": "error",
-            "error": "UNKNOWN_ERROR",
-            "code": "UNKNOWN_ERROR",
-            "message": "Could not complete request for an unknown reason.",
-            "servers_checked": list(outcomes.keys()),
-            "per_server": per_server,
-        }), 500
-
-    except GarenaAPIError as e:
-        return jsonify({"status": "error", "error": e.code,
-                        "code": e.code, "message": e.message}), e.status_code
-    except Exception as e:
-        try:
-            traceback.print_exc()
-        except Exception:
-            pass
-        status, code, msg = _classify_exception(e, "accinfo")
+    except GarenaAPIError as exc:
+        return jsonify({"status": "error", "error": exc.code,
+                        "code": exc.code, "message": exc.message}), exc.status_code
+    except Exception as exc:
+        traceback.print_exc()
+        status, code, message = _classify_exception(exc, "accinfo")
         return jsonify({"status": "error", "error": code,
-                        "code": code, "message": msg}), status
+                        "code": code, "message": message}), status
 
 
 @app.route("/stats", methods=["GET"])
@@ -762,7 +730,7 @@ def get_player_stat():
             return jsonify({"success": False, "error": "INVALID_MATCHMODE",
                             "message": "Matchmode must be CAREER, NORMAL, or RANKED"}), 400
 
-        data, uid_used, attempts = _call_with_rotation(
+        data, _uid_used = _call_with_rotation(
             server,
             lambda auth: get_player_stats(
                 auth["token"], auth["serverUrl"], gamemode, uid, matchmode
@@ -775,17 +743,14 @@ def get_player_stat():
 
         return jsonify({
             "success": True, "data": data,
-            "metadata": {
-                "server": server, "uid": uid,
-                "gamemode": gamemode, "matchmode": matchmode,
-                "guest_used": uid_used,
-                "guests_tried": len(attempts),
-            },
+            "metadata": {"server": server, "uid": uid,
+                         "gamemode": gamemode, "matchmode": matchmode,
+                         "guest_used": _uid_used,
+                         "group": _group_of(server)},
         }), 200
 
     except GarenaAPIError as e:
-        return jsonify({"success": False, "error": e.code,
-                        "message": e.message}), e.status_code
+        return jsonify({"success": False, "error": e.code, "message": e.message}), e.status_code
     except ValueError as e:
         return jsonify({"success": False, "error": "INVALID_REQUEST",
                         "message": str(e)}), 400
@@ -815,7 +780,7 @@ def get_search_account_by_keyword():
                             "message": f"Invalid server: {region}",
                             "available_servers": list(accounts.keys())}), 400
 
-        result, uid_used, attempts = _call_with_rotation(
+        result, _uid_used = _call_with_rotation(
             region,
             lambda auth: search_account_by_keyword(
                 auth["serverUrl"], auth["token"], term
@@ -836,4 +801,4 @@ def get_search_account_by_keyword():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    app.run(debug=False, host="0.0.0.0", port=5000)
