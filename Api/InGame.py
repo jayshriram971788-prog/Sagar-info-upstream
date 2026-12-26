@@ -32,8 +32,16 @@ def search_account_by_keyword(server_url, token, keyword):
     return decode_protobuf(response.content, Proto.compiled.SearchAccountByName_pb2.response)
 
 
-def get_player_personal_show(server_url, token, account_id, need_gallery_info=False, call_sign_src=7):
-    """Fetch player personal information."""
+def get_player_personal_show(
+    server_url,
+    token,
+    account_id,
+    need_gallery_info=False,
+    call_sign_src=7,
+    need_blacklist=True,
+    need_spark_info=False,
+):
+    """Fetch player personal information with optional gallery/blacklist/spark data."""
 
     proto = Proto.compiled.PlayerPersonalShow_pb2.request()
     fields = proto.DESCRIPTOR.fields_by_name
@@ -43,11 +51,16 @@ def get_player_personal_show(server_url, token, account_id, need_gallery_info=Fa
         "callSignSrc": int(call_sign_src),
     }
 
-    if "needGalleryInfo" in fields:
-        data["needGalleryInfo"] = bool(need_gallery_info)
-
-    if "needSparkInfo" in fields:
-        data["needSparkInfo"] = False
+    # Only set fields present in the compiled schema, so older generated
+    # protobuf modules remain compatible.
+    optional_values = {
+        "needGalleryInfo": bool(need_gallery_info),
+        "needBlacklist": bool(need_blacklist),
+        "needSparkInfo": bool(need_spark_info),
+    }
+    for field_name, value in optional_values.items():
+        if field_name in fields:
+            data[field_name] = value
 
     payload = encode_protobuf(data, proto)
 
